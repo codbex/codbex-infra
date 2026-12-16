@@ -35,6 +35,13 @@ on:
         type: string
         description: 'Comma-separated list of ORAS repositories to pull (optional)'
         default: ''
+      codeql-languages:
+        description: >-
+          JSON list of the CodeQL languages to analyze. A product without JavaScript or TypeScript
+          sources passes '["java-kotlin"]': CodeQL fails a language it finds no code for.
+        type: string
+        required: false
+        default: '["java-kotlin", "javascript-typescript"]'
     
 run-name: 'version set to ${{ inputs.release-version }} for release'
 
@@ -375,11 +382,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - language: java-kotlin
-            build-mode: manual
-          - language: javascript-typescript
-            build-mode: none
+        language: ${{ fromJSON(inputs.codeql-languages) }}
 
     steps:
       - name: Checkout repository
@@ -403,7 +406,7 @@ jobs:
         uses: github/codeql-action/init@v3
         with:
           languages: ${{ matrix.language }}
-          build-mode: ${{ matrix.build-mode }}
+          build-mode: ${{ matrix.language == 'java-kotlin' && 'manual' || 'none' }}
           config: |
             name: "Comprehensive Multi-language CodeQL Config"
             query-filters:
@@ -581,8 +584,10 @@ jobs:
         run: |
           cp uploaded-artifacts/security_report/summary.pdf release_files/security-report.pdf
           
-          cp uploaded-artifacts/sast_codeql_sarif_java-kotlin/java.sarif release_files/sast_codeql_sarif_java-kotlin.sarif
-          cp uploaded-artifacts/sast_codeql_sarif_javascript-typescript/javascript.sarif release_files/sast_codeql_sarif_javascript-typescript.sarif
+          # One SARIF file per analyzed CodeQL language (see the codeql-languages input).
+          for dir in uploaded-artifacts/sast_codeql_sarif_*; do
+            cp "$dir"/*.sarif "release_files/$(basename "$dir").sarif"
+          done
          
           cp uploaded-artifacts/sast_docker_scout_sarif.json/sast_docker_scout_sarif.json release_files/sast_docker_scout_sarif.json
           

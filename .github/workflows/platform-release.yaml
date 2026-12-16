@@ -585,8 +585,11 @@ jobs:
           cp uploaded-artifacts/security_report/summary.pdf release_files/security-report.pdf
           
           # One SARIF file per analyzed CodeQL language (see the codeql-languages input).
+          # The folder of a language that was not analyzed exists but is empty: skip it.
           for dir in uploaded-artifacts/sast_codeql_sarif_*; do
-            cp "$dir"/*.sarif "release_files/$(basename "$dir").sarif"
+            for sarif in "$dir"/*.sarif; do
+              if [ -f "$sarif" ]; then cp "$sarif" "release_files/$(basename "$dir").sarif"; fi
+            done
           done
          
           cp uploaded-artifacts/sast_docker_scout_sarif.json/sast_docker_scout_sarif.json release_files/sast_docker_scout_sarif.json

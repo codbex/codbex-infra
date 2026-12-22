@@ -47,15 +47,43 @@ run-name: 'version set to ${{ inputs.release-version }} for release'
 
 permissions:
   contents: write
-  
+
 env:
   # Maven Central answers HTTP 429 when the runners hit it too often. Maven retries by itself, but its
   # default (3 retries starting at 5 s, about 30 s in all) ran out during a release. Allow about 3.5 min.
-  MAVEN_ARGS: -Daether.transport.http.retryHandler.count=6 -Daether.transport.http.retryHandler.interval=10000
+  # Both names are needed: the pinned Maven 3.9 reads only aether.connector.*, the runner's 3.10 only aether.transport.*.
+  MAVEN_ARGS: >-
+    -Daether.connector.http.retryHandler.count=6 -Daether.connector.http.retryHandler.interval=10000
+    -Daether.transport.http.retryHandler.count=6 -Daether.transport.http.retryHandler.interval=10000
 
 jobs:
+  # A version is released once. The release branch is pushed right after the Maven publish, so a new
+  # run of a version that has one would push images built from the current main over the released ones.
+  # Only the first attempt is refused: a re-run completes its own release, and the publishing steps
+  # below skip what an earlier attempt has already published.
+  preflight:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Refuse a version that is already released
+        if: ${{ github.run_attempt == 1 }}
+        env:
+          VERSION: ${{ inputs.release-version }}
+        run: |
+          status=0
+          git ls-remote --exit-code origin "refs/heads/$VERSION" > /dev/null || status=$?
+          case "$status" in
+            0) echo "::error::the release branch $VERSION already exists - release a new version, or complete the run that released it with 'Re-run failed jobs'"; exit 1 ;;
+            2) echo "$VERSION is not released yet" ;;
+            *) echo "::error::could not read the branches of the repository"; exit 1 ;;
+          esac
+
   release-docker-images:
     if: ${{ inputs.docker-release }}
+    needs: preflight
     runs-on: ${{ matrix.runner }}
     permissions:
       packages: write
@@ -185,6 +213,7 @@ jobs:
           docker buildx imagetools inspect ghcr.io/codbex/${{ inputs.platform-name }}:${{ inputs.release-version }}
 
   release-artifacts:
+    needs: preflight
     runs-on: ubuntu-latest
     permissions:
       security-events: write # Required to upload SARIF to GitHub Security tab
@@ -259,9 +288,10 @@ jobs:
         git config user.name "${{ secrets.GH_USERNAME }}"
         git config user.email "${{ secrets.GH_EMAIL }}"
 
-    # An earlier attempt that pushed the release branch has already published to Central and pushed main.
-    # A re-run must not do either again as central refuses a version it already has.
-    # Skip those steps so that the job succeeds and github-release can run.
+    # An earlier attempt that pushed the release branch has already published to Central.
+    # A re-run must not publish again as central refuses a version it already has.
+    # Skip those steps so that the job succeeds and github-release can run. "Push the release branch
+    # and main" still runs: the branch is pushed first, so main may not have been.
     - name: Check for an earlier attempt of this release
       id: earlier-attempt
       env:
@@ -269,7 +299,7 @@ jobs:
       run: |
         if git ls-remote --exit-code origin "refs/heads/$RELEASE_VERSION" > /dev/null; then
           echo "released=true" >> "$GITHUB_OUTPUT"
-          echo "::notice::Branch $RELEASE_VERSION exists: an earlier attempt already published and pushed this release, so this job does not do it again."
+          echo "::notice::Branch $RELEASE_VERSION exists: an earlier attempt already published this release, so this job does not do it again."
         else
           status=$?
           # 2 means no such branch; anything else is a real error.
@@ -326,10 +356,34 @@ jobs:
       run: |
         helm push /tmp/${{ inputs.platform-name }}-${{ inputs.release-version }}-otc.tgz oci://ghcr.io/${{ github.repository_owner }}/helm/otc
 
+    # Maven Central refuses a version it already has ("Component already exists"). A deployment is
+    # published as a whole, so the parent pom tells whether an earlier attempt of this run did it.
     - name: Maven Publish Package
       if: ${{ inputs.maven-release && steps.earlier-attempt.outputs.released != 'true' }}
-      run: mvn deploy -P release -DskipTests -DstagingProgressTimeoutMinutes=10
+      run: |
+        if [ "$RUN_ATTEMPT" -gt 1 ]; then
+          path=$(python3 - <<'EOF'
+        import os
+        import xml.etree.ElementTree as ET
+        ns = '{http://maven.apache.org/POM/4.0.0}'
+        pom = ET.parse('pom.xml').getroot()
+        group = pom.findtext(ns + 'groupId') or pom.findtext(ns + 'parent/' + ns + 'groupId')
+        artifact = pom.findtext(ns + 'artifactId')
+        version = os.environ['VERSION']
+        print(f"{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom")
+        EOF
+          )
+          status=$(curl -sI --retry 8 -o /dev/null -w '%{http_code}' "https://repo1.maven.org/maven2/$path")
+          case "$status" in
+            200) echo "::notice::$VERSION is already on Maven Central - deploy skipped"; exit 0 ;;
+            404) ;;
+            *) echo "::error::Maven Central answered $status for $path - cannot tell whether $VERSION is published"; exit 1 ;;
+          esac
+        fi
+        mvn deploy -P release -DskipTests -DstagingProgressTimeoutMinutes=10
       env:
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+        VERSION: ${{ inputs.release-version }}
         MAVEN_USERNAME: ${{ secrets.OSSRH_USERNAME }}
         MAVEN_PASSWORD: ${{ secrets.OSSRH_TOKEN }}
         GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
@@ -350,9 +404,22 @@ jobs:
         mvn versions:set -DnewVersion=${{ inputs.snapshot-version }}
         git add .
         git commit -m "version set to ${{ inputs.snapshot-version }} for development"
+
+    # The release branch goes first: it marks the version as released. One that an earlier attempt
+    # pushed is kept, and main continues from it. main may have moved since the run started.
+    - name: Push the release branch and main
+      env:
+        VERSION: ${{ inputs.release-version }}
+      run: |
+        git fetch origin
+        if git show-ref --verify --quiet "refs/remotes/origin/$VERSION"; then
+          echo "::notice::the release branch $VERSION was pushed by an earlier attempt - kept"
+          git checkout -f -B main "origin/$VERSION"
+        else
+          git push origin "HEAD:refs/heads/$VERSION"
+        fi
+        git merge --no-edit origin/main
         git push origin main
-        git checkout -b ${{ inputs.release-version }}
-        git push --set-upstream origin ${{ inputs.release-version }}
 
   sast-docker-scout-scan:
     if: ${{ inputs.code-scans }}
@@ -627,6 +694,8 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: v${{ inputs.release-version }}
+          # Not the default branch, which may have moved by the time of a re-run.
+          target_commitish: ${{ inputs.release-version }}
           name: ${{ inputs.release-version }}
           draft: false
           prerelease: false

@@ -48,10 +48,13 @@ run-name: 'version set to ${{ inputs.release-version }} for release'
 permissions:
   contents: write
 
-# Maven Central throttles the runners (429 Too Many Requests). Maven retries a 429 on its own, but
-# gives up after 30 seconds (3 retries, waiting 5, 10 and 15 s); 8 retries wait up to 3 minutes.
 env:
-  MAVEN_ARGS: -Daether.connector.http.retryHandler.count=8
+  # Maven Central answers HTTP 429 when the runners hit it too often. Maven retries by itself, but its
+  # default (3 retries starting at 5 s, about 30 s in all) ran out during a release. Allow about 3.5 min.
+  # Both names are needed: the pinned Maven 3.9 reads only aether.connector.*, the runner's 3.10 only aether.transport.*.
+  MAVEN_ARGS: >-
+    -Daether.connector.http.retryHandler.count=6 -Daether.connector.http.retryHandler.interval=10000
+    -Daether.transport.http.retryHandler.count=6 -Daether.transport.http.retryHandler.interval=10000
 
 jobs:
   # A version is released once. The release branch is pushed right after the Maven publish, so a new
@@ -285,6 +288,25 @@ jobs:
         git config user.name "${{ secrets.GH_USERNAME }}"
         git config user.email "${{ secrets.GH_EMAIL }}"
 
+    # An earlier attempt that pushed the release branch has already published to Central.
+    # A re-run must not publish again as central refuses a version it already has.
+    # Skip those steps so that the job succeeds and github-release can run. "Push the release branch
+    # and main" still runs: the branch is pushed first, so main may not have been.
+    - name: Check for an earlier attempt of this release
+      id: earlier-attempt
+      env:
+        RELEASE_VERSION: ${{ inputs.release-version }}
+      run: |
+        if git ls-remote --exit-code origin "refs/heads/$RELEASE_VERSION" > /dev/null; then
+          echo "released=true" >> "$GITHUB_OUTPUT"
+          echo "::notice::Branch $RELEASE_VERSION exists: an earlier attempt already published this release, so this job does not do it again."
+        else
+          status=$?
+          # 2 means no such branch; anything else is a real error.
+          if [ "$status" -ne 2 ]; then exit "$status"; fi
+          echo "released=false" >> "$GITHUB_OUTPUT"
+        fi
+
     - name: Maven Set Release Version
       run: |
         mvn versions:set -DnewVersion=${{ inputs.release-version }}
@@ -330,14 +352,14 @@ jobs:
         mv /tmp/${{ inputs.platform-name }}-${{ inputs.release-version }}.tgz /tmp/${{ inputs.platform-name }}-${{ inputs.release-version }}-otc.tgz # rename the tar file
 
     - name: Push OTC Helm Chart to GitHub OCI Registry
-      if: ${{ inputs.release-otc-helm-chart }}
+      if: ${{ inputs.release-otc-helm-chart && steps.earlier-attempt.outputs.released != 'true' }}
       run: |
         helm push /tmp/${{ inputs.platform-name }}-${{ inputs.release-version }}-otc.tgz oci://ghcr.io/${{ github.repository_owner }}/helm/otc
 
     # Maven Central refuses a version it already has ("Component already exists"). A deployment is
     # published as a whole, so the parent pom tells whether an earlier attempt of this run did it.
     - name: Maven Publish Package
-      if: ${{ inputs.maven-release }}
+      if: ${{ inputs.maven-release && steps.earlier-attempt.outputs.released != 'true' }}
       run: |
         if [ "$RUN_ATTEMPT" -gt 1 ]; then
           path=$(python3 - <<'EOF'
@@ -368,7 +390,7 @@ jobs:
 
       # Update versions with dev version
     - name: OTC helm - set snapshot version
-      if: ${{ inputs.release-otc-helm-chart }}
+      if: ${{ inputs.release-otc-helm-chart && steps.earlier-attempt.outputs.released != 'true' }}
       run: |
         sed -i "s/^version: .*/version: ${{ inputs.snapshot-version }}/" helm/otc/chart/Chart.yaml
         sed -i "s/^appVersion: .*/appVersion: ${{ inputs.snapshot-version }}/" helm/otc/chart/Chart.yaml
@@ -377,6 +399,7 @@ jobs:
         git commit -m "Update OTC helm version to ${{ inputs.snapshot-version }} for development"
 
     - name: Maven Set Snapshot Version
+      if: ${{ steps.earlier-attempt.outputs.released != 'true' }}
       run: |
         mvn versions:set -DnewVersion=${{ inputs.snapshot-version }}
         git add .

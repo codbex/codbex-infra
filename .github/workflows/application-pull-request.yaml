@@ -22,6 +22,9 @@ on:
         default: "app.image"
 
 env:
+  # Maven reads com.codbex artifacts from GitHub Packages, which asks for a token even for public ones.
+  # setup-java writes a settings.xml with the server 'github' that takes it from GITHUB_TOKEN.
+  GITHUB_TOKEN: ${{ github.token }}
   APP_IMAGE: ${{ inputs.application-name }}:test
 
 jobs:
@@ -36,6 +39,9 @@ jobs:
           distribution: 'corretto'
           java-version: '21'
           architecture: x64
+          server-id: github
+          server-username: GITHUB_ACTOR
+          server-password: GITHUB_TOKEN
 
       # Application setup
       - name: Install NodeJS

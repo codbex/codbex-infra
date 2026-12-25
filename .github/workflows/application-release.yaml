@@ -25,6 +25,11 @@ on:
 
 run-name: 'version set to ${{ inputs.release-version }} for release'
 
+env:
+  # Maven reads com.codbex artifacts from GitHub Packages, which asks for a token even for public ones.
+  # setup-java writes a settings.xml with the server 'github' that takes it from GITHUB_TOKEN.
+  GITHUB_TOKEN: ${{ github.token }}
+
 jobs:
   release:
     runs-on: ${{ matrix.runner }}
@@ -47,6 +52,9 @@ jobs:
       with:
         distribution: 'corretto'
         java-version: '21'
+        server-id: github
+        server-username: GITHUB_ACTOR
+        server-password: GITHUB_TOKEN
 
     - name: Install NodeJS
       if: ${{ inputs.install-dependencies }}

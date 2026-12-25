@@ -1,0 +1,293 @@
+name: Release products on a new Dirigible
+
+# A new Dirigible release on Maven Central -> build the platform parent and every product against it ->
+# one approval (environment 'products-release') -> release the parent, then the products that were green.
+# The state is an issue in this repository, one per version. A version that has its issue is not started
+# again by the schedule; run the workflow by hand to repeat it, what is released already is skipped.
+
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Dirigible version, e.g. 15.62.0 (empty = the latest release)
+        required: false
+      products:
+        description: Only these products, comma separated, e.g. codbex-gaia,codbex-rhea (empty = all)
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  # codbex-kronos, codbex-phoebe and codbex-theia are left out on purpose
+  PRODUCTS: >-
+    codbex-gaia codbex-rhea codbex-atlas codbex-helios codbex-hades codbex-hyperion codbex-iapetus
+    codbex-oceanus
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    outputs:
+      version: ${{ steps.detect.outputs.version }}
+      products: ${{ steps.detect.outputs.products }}
+      issue: ${{ steps.detect.outputs.issue }}
+    steps:
+      - name: Look for a new Dirigible release
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+          ONLY: ${{ inputs.products }}
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ -z "$VERSION" ]; then
+            VERSION=$(gh api repos/eclipse-dirigible/dirigible/releases/latest --jq .tag_name)
+            VERSION=${VERSION#v}
+          fi
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::'$VERSION' is not a release version"; exit 1; }
+
+          title="Products on Dirigible $VERSION"
+          issue=$(gh issue list --state all --limit 200 --json number,title --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+          if [ -n "$issue" ] && [ "$MANUAL" != true ]; then
+            echo "Dirigible $VERSION is handled in issue #$issue"; exit 0
+          fi
+
+          status=$(curl -s --retry 5 -o /dev/null -w '%{http_code}' "https://repo1.maven.org/maven2/org/eclipse/dirigible/dirigible-parent/$VERSION/dirigible-parent-$VERSION.pom")
+          if [ "$status" != 200 ]; then
+            echo "::notice::Dirigible $VERSION is not on Maven Central yet ($status)"
+            if [ "$MANUAL" = true ]; then exit 1; fi
+            exit 0
+          fi
+
+          # Without its reviewer the environment would let a release through unasked.
+          reviewers=$(gh api "repos/$GH_REPO/environments/products-release" --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]] | length')
+          if [ "${reviewers:-0}" -lt 1 ]; then echo "::error::the environment 'products-release' has no required reviewer"; exit 1; fi
+
+          selected=$PRODUCTS
+          if [ -n "$ONLY" ]; then
+            selected=${ONLY//,/ }
+            for p in $selected; do
+              case " $PRODUCTS " in *" $p "*) ;; *) echo "::error::'$p' is not one of: $PRODUCTS"; exit 1 ;; esac
+            done
+          fi
+
+          if [ -z "$issue" ]; then
+            issue=$(gh issue create --title "$title" --body "Dirigible $VERSION is on Maven Central. The parent and the products are being built against it: $RUN_URL" | grep -oE '[0-9]+$')
+          else
+            gh issue reopen "$issue" 2> /dev/null || true
+            gh issue comment "$issue" --body "Started again by @$GITHUB_ACTOR: $RUN_URL"
+          fi
+          # shellcheck disable=SC2086 # one argument per product
+          {
+            echo "version=$VERSION"
+            echo "issue=$issue"
+            echo "products=$(jq -cn '$ARGS.positional' --args $selected)"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.product }}
+    needs: detect
+    if: ${{ needs.detect.outputs.version != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        product: ${{ fromJSON(needs.detect.outputs.products) }}
+    env:
+      VERSION: ${{ needs.detect.outputs.version }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: infra
+      - uses: actions/checkout@v4
+        with:
+          repository: codbex/codbex-platform-parent
+          path: parent
+      - uses: actions/checkout@v4
+        with:
+          repository: codbex/${{ matrix.product }}
+          path: product
+
+      - name: Set up JDK Corretto 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'corretto'
+          java-version: '21'
+          server-id: github
+          server-username: GITHUB_ACTOR
+          server-password: GITHUB_TOKEN
+
+      - name: Install NodeJS
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+
+      - name: Install TypeScript and esbuild
+        run: npm install -g typescript@5.9.3 esbuild
+
+      - name: Move the parent and the product to ${{ needs.detect.outputs.version }}
+        run: |
+          set -euo pipefail
+          # the released parent will be read from GitHub Packages
+          grep -q 'maven.pkg.github.com/codbex/codbex-platform-parent' product/pom.xml || { echo "::error::the pom.xml does not read the parent from GitHub Packages yet"; exit 1; }
+          python3 infra/scripts/products-release.py bump parent parent "$VERSION"
+          python3 infra/scripts/products-release.py bump product product "$VERSION"
+
+      - name: Install the parent locally
+        working-directory: parent
+        run: |
+          mvn -B -ntp versions:set -DnewVersion="$VERSION"
+          mvn -B -ntp clean install
+
+      - name: Build the product
+        working-directory: product
+        run: mvn -B -ntp clean install
+
+      - name: Mark as green
+        run: echo ok > "$RUNNER_TEMP/green"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: green-${{ matrix.product }}
+          path: ${{ runner.temp }}/green
+          retention-days: 1
+          overwrite: true
+
+  summary:
+    needs: [detect, build]
+    if: ${{ !cancelled() && needs.detect.outputs.version != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      issues: write
+    outputs:
+      green: ${{ steps.summary.outputs.green }}
+    steps:
+      - name: Report the builds and ask for the approval
+        id: summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.detect.outputs.version }}
+          PRODUCTS: ${{ needs.detect.outputs.products }}
+          ISSUE: ${{ needs.detect.outputs.issue }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          names=$(gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[].name')
+          green=$(jq -c --arg names "$names" '($names | split("\n")) as $n | map(select(("green-" + .) as $a | $n | index($a)))' <<< "$PRODUCTS")
+          red=$(jq -r --argjson green "$green" '. - $green | join(", ")' <<< "$PRODUCTS")
+          echo "green=$green" >> "$GITHUB_OUTPUT"
+          {
+            echo "**Dirigible $VERSION: the builds are done.**"
+            echo
+            echo "- Green: $(jq -r 'if length > 0 then join(", ") else "none" end' <<< "$green")"
+            if [ -n "$red" ]; then echo "- Failed, will not be released: $red"; fi
+            echo
+            if [ "$green" = '[]' ]; then echo "Nothing to release: $RUN_URL"; else echo "To release the parent and the green products, open $RUN_URL, choose *Review deployments* and approve."; fi
+          } > comment.md
+          gh issue comment "$ISSUE" --body-file comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+
+  parent:
+    name: Release codbex-platform-parent
+    needs: [detect, summary]
+    if: ${{ !cancelled() && needs.summary.result == 'success' && needs.summary.outputs.green != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: products-release # the approval
+    permissions:
+      contents: read
+      packages: read
+    env:
+      VERSION: ${{ needs.detect.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Release
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          GIT_USER: ${{ secrets.GH_USERNAME }}
+          GIT_EMAIL: ${{ secrets.GH_EMAIL }}
+        run: python3 scripts/products-release.py release codbex-platform-parent "$VERSION"
+      - name: Wait until the products can download it
+        env:
+          PACKAGES_TOKEN: ${{ github.token }}
+        run: |
+          url="https://maven.pkg.github.com/codbex/codbex-platform-parent/com/codbex/platform/codbex-platform-parent/$VERSION/codbex-platform-parent-$VERSION.pom"
+          for _ in $(seq 40); do
+            status=$(curl -sL -u "x:$PACKAGES_TOKEN" -o /dev/null -w '%{http_code}' "$url")
+            if [ "$status" = 200 ]; then exit 0; fi
+            sleep 15
+          done
+          echo "::error::codbex-platform-parent $VERSION cannot be downloaded from GitHub Packages ($status)"; exit 1
+
+  release:
+    name: Release ${{ matrix.product }}
+    needs: [detect, summary, parent]
+    if: ${{ !cancelled() && needs.parent.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        product: ${{ fromJSON(needs.summary.outputs.green) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Release
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          GIT_USER: ${{ secrets.GH_USERNAME }}
+          GIT_EMAIL: ${{ secrets.GH_EMAIL }}
+          PRODUCT: ${{ matrix.product }}
+          VERSION: ${{ needs.detect.outputs.version }}
+        run: python3 scripts/products-release.py release "$PRODUCT" "$VERSION"
+
+  report:
+    needs: [detect, build, summary, parent, release]
+    if: ${{ always() && needs.detect.outputs.version != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Report the result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.detect.outputs.version }}
+          PRODUCTS: ${{ needs.detect.outputs.products }}
+          ISSUE: ${{ needs.detect.outputs.issue }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          missing=0
+          {
+            echo "| Dirigible $VERSION | Released |"
+            echo "|---|---|"
+            for repo in codbex-platform-parent $(jq -r '.[]' <<< "$PRODUCTS"); do
+              if url=$(gh release view "v$VERSION" -R "codbex/$repo" --json url --jq .url 2> /dev/null); then
+                echo "| $repo | [yes]($url) |"
+              else
+                echo "| $repo | **no** |"; missing=$((missing + 1))
+              fi
+            done
+            echo
+            if [ "$missing" -gt 0 ]; then echo "Not everything is released. Details: $RUN_URL. After a fix, run the workflow by hand with version \`$VERSION\`: what is released is skipped."; fi
+            echo "$missing" > "$RUNNER_TEMP/missing"
+          } > comment.md
+          gh issue comment "$ISSUE" --body-file comment.md
+          if [ "$(cat "$RUNNER_TEMP/missing")" = 0 ]; then gh issue close "$ISSUE"; fi

@@ -11,12 +11,18 @@ on:
         required: false
         default: '["java-kotlin", "javascript-typescript"]'
 
+env:
+  # Maven reads com.codbex artifacts from GitHub Packages, which asks for a token even for public ones.
+  # setup-java writes a settings.xml with the server 'github' that takes it from GITHUB_TOKEN.
+  GITHUB_TOKEN: ${{ github.token }}
+
 jobs:
   sast-codeql-analyze:
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
     permissions:
       security-events: write # Required to upload SARIF to GitHub Security tab
+      packages: read
 
     strategy:
       fail-fast: false
@@ -33,6 +39,9 @@ jobs:
           distribution: 'corretto'
           java-version: '21'
           architecture: x64
+          server-id: github
+          server-username: GITHUB_ACTOR
+          server-password: GITHUB_TOKEN
 
       - name: Set up Node.js
         uses: actions/setup-node@v4

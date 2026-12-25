@@ -49,6 +49,9 @@ permissions:
   contents: write
 
 env:
+  # Maven reads com.codbex artifacts from GitHub Packages, which asks for a token even for public ones.
+  # setup-java writes a settings.xml with the server 'github' that takes it from GITHUB_TOKEN.
+  GITHUB_TOKEN: ${{ github.token }}
   # Maven Central answers HTTP 429 when the runners hit it too often. Maven retries by itself, but its
   # default (3 retries starting at 5 s, about 30 s in all) ran out during a release. Allow about 3.5 min.
   # Both names are needed: the pinned Maven 3.9 reads only aether.connector.*, the runner's 3.10 only aether.transport.*.
@@ -115,6 +118,9 @@ jobs:
         with:
           distribution: 'corretto'
           java-version: '21'
+          server-id: github
+          server-username: GITHUB_ACTOR
+          server-password: GITHUB_TOKEN
 
       - name: Install NodeJS
         uses: actions/setup-node@v4
@@ -235,29 +241,16 @@ jobs:
         restore-keys: ${{ runner.os }}-maven-
 
     - name: Set up JDK Corretto 21
-      if: ${{ !inputs.maven-release }}
       uses: actions/setup-java@v4
       with:
         distribution: 'corretto'
         java-version: '21'
         architecture: x64
-        
-    - name: Set up JDK Corretto 21
-      if: ${{ inputs.maven-release }}
-      uses: actions/setup-java@v4
-      with:
-        distribution: 'corretto'
-        java-version: '21'
-        architecture: x64
-        server-id: ossrh
-        server-username: MAVEN_USERNAME
-        server-password: MAVEN_PASSWORD
-        gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+        server-id: github
+        server-username: GITHUB_ACTOR
+        server-password: GITHUB_TOKEN
 
-    # Maven 3.10.0 (runner image 20261004) makes central-publishing-maven-plugin 0.11.0 bundle the
-    # local repository's maven-metadata-local.xml and _remote.repositories, and Central refuses the
-    # whole deployment ("Bundle has content that does NOT have a .pom file"). Same fix as
-    # eclipse-dirigible/dirigible#7814. Pinned until the plugin supports 3.10.
+    # Pinned so that a new runner image cannot change the Maven that publishes a release.
     - name: Set up Maven 3.9.16
       run: |
         curl -fsSL https://archive.apache.org/dist/maven/maven-3/3.9.16/binaries/apache-maven-3.9.16-bin.tar.gz | tar xz -C "$RUNNER_TEMP"
@@ -269,7 +262,7 @@ jobs:
         echo "$version"
         case "$version" in
           *"Apache Maven 3.9.16"*) ;;
-          *) echo "::error::the release must run on Maven 3.9.16 (central-publishing 0.11.0 breaks on 3.10)"; exit 1 ;;
+          *) echo "::error::the release must run on Maven 3.9.16"; exit 1 ;;
         esac
 
     - name: Install NodeJS
@@ -288,8 +281,8 @@ jobs:
         git config user.name "${{ secrets.GH_USERNAME }}"
         git config user.email "${{ secrets.GH_EMAIL }}"
 
-    # An earlier attempt that pushed the release branch has already published to Central.
-    # A re-run must not publish again as central refuses a version it already has.
+    # An earlier attempt that pushed the release branch has already published to GitHub Packages.
+    # A re-run must not publish again, GitHub Packages refuses a version it already has (409).
     # Skip those steps so that the job succeeds and github-release can run. "Push the release branch
     # and main" still runs: the branch is pushed first, so main may not have been.
     - name: Check for an earlier attempt of this release
@@ -356,37 +349,58 @@ jobs:
       run: |
         helm push /tmp/${{ inputs.platform-name }}-${{ inputs.release-version }}-otc.tgz oci://ghcr.io/${{ github.repository_owner }}/helm/otc
 
-    # Maven Central refuses a version it already has ("Component already exists"). A deployment is
-    # published as a whole, so the parent pom tells whether an earlier attempt of this run did it.
+    # Published to the GitHub Packages of the repository that releases, not to Maven Central, which
+    # limits the files a namespace may publish in a month. The 'release' profile stays off: it signs
+    # for Central and its plugin takes over the deploy.
+    # The modules are uploaded one by one, so a re-run publishes only those an earlier attempt did not.
     - name: Maven Publish Package
       if: ${{ inputs.maven-release && steps.earlier-attempt.outputs.released != 'true' }}
+      env:
+        VERSION: ${{ inputs.release-version }}
+        REGISTRY: https://maven.pkg.github.com/${{ github.repository }}
       run: |
-        if [ "$RUN_ATTEMPT" -gt 1 ]; then
-          path=$(python3 - <<'EOF'
-        import os
+        set -euo pipefail
+        python3 - <<'EOF' > "$RUNNER_TEMP/modules"
+        import os, sys, urllib.error, urllib.request, base64
         import xml.etree.ElementTree as ET
         ns = '{http://maven.apache.org/POM/4.0.0}'
-        pom = ET.parse('pom.xml').getroot()
-        group = pom.findtext(ns + 'groupId') or pom.findtext(ns + 'parent/' + ns + 'groupId')
-        artifact = pom.findtext(ns + 'artifactId')
-        version = os.environ['VERSION']
-        print(f"{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom")
+        version, registry = os.environ['VERSION'], os.environ['REGISTRY']
+        auth = base64.b64encode(f"x:{os.environ['GITHUB_TOKEN']}".encode()).decode()
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args):
+                return None  # an existing file answers with a redirect to its storage
+
+        opener = urllib.request.build_opener(NoRedirect)
+
+        def published(group, artifact):
+            url = f"{registry}/{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.pom"
+            try:
+                opener.open(urllib.request.Request(url, headers={'Authorization': f'Basic {auth}'}), timeout=60)
+                return True
+            except urllib.error.HTTPError as e:
+                if e.code in (301, 302, 307):
+                    return True
+                if e.code == 404:
+                    return False
+                sys.exit(f'::error::GitHub Packages answered {e.code} for {url}')
+
+        def walk(folder):
+            pom = ET.parse(os.path.join(folder, 'pom.xml')).getroot()
+            group = pom.findtext(ns + 'groupId') or pom.findtext(f'{ns}parent/{ns}groupId')
+            artifact = pom.findtext(ns + 'artifactId')
+            if published(group, artifact):
+                print(f'::notice::{artifact} {version} is already published - skipped', file=sys.stderr)
+            else:
+                print(folder)
+            for module in pom.findall(f'{ns}modules/{ns}module'):
+                walk(os.path.normpath(os.path.join(folder, module.text.strip())))
+
+        walk('.')
         EOF
-          )
-          status=$(curl -sI --retry 8 -o /dev/null -w '%{http_code}' "https://repo1.maven.org/maven2/$path")
-          case "$status" in
-            200) echo "::notice::$VERSION is already on Maven Central - deploy skipped"; exit 0 ;;
-            404) ;;
-            *) echo "::error::Maven Central answered $status for $path - cannot tell whether $VERSION is published"; exit 1 ;;
-          esac
-        fi
-        mvn deploy -P release -DskipTests -DstagingProgressTimeoutMinutes=10
-      env:
-        RUN_ATTEMPT: ${{ github.run_attempt }}
-        VERSION: ${{ inputs.release-version }}
-        MAVEN_USERNAME: ${{ secrets.OSSRH_USERNAME }}
-        MAVEN_PASSWORD: ${{ secrets.OSSRH_TOKEN }}
-        GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        modules=$(paste -sd, "$RUNNER_TEMP/modules")
+        if [ -z "$modules" ]; then echo "::notice::$VERSION is already published - deploy skipped"; exit 0; fi
+        mvn deploy -DskipTests -pl "$modules" "-DaltDeploymentRepository=github::$REGISTRY"
 
       # Update versions with dev version
     - name: OTC helm - set snapshot version
@@ -469,6 +483,7 @@ jobs:
     needs: release-docker-manifest
     permissions:
       security-events: write # Required to upload SARIF to GitHub Security tab
+      packages: read
 
     strategy:
       fail-fast: false
@@ -485,6 +500,9 @@ jobs:
           distribution: 'corretto'
           java-version: '21'
           architecture: x64
+          server-id: github
+          server-username: GITHUB_ACTOR
+          server-password: GITHUB_TOKEN
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:

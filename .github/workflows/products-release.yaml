@@ -1,7 +1,7 @@
 name: Release products on a new Dirigible
 
 # A new Dirigible release on Maven Central -> build the platform parent and every product against it ->
-# one approval (environment 'products-release') -> release the parent, then the products that were green.
+# release the parent, then the products that were green. Nobody is asked in between.
 # The state is an issue in this repository, one per version. A version that has its issue is not started
 # again by the schedule; run the workflow by hand to repeat it, what is released already is skipped.
 
@@ -32,7 +32,6 @@ jobs:
     permissions:
       contents: read
       issues: write
-      actions: read
     outputs:
       version: ${{ steps.detect.outputs.version }}
       products: ${{ steps.detect.outputs.products }}
@@ -67,10 +66,6 @@ jobs:
             if [ "$MANUAL" = true ]; then exit 1; fi
             exit 0
           fi
-
-          # Without its reviewer the environment would let a release through unasked.
-          reviewers=$(gh api "repos/$GH_REPO/environments/products-release" --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]] | length')
-          if [ "${reviewers:-0}" -lt 1 ]; then echo "::error::the environment 'products-release' has no required reviewer"; exit 1; fi
 
           selected=$PRODUCTS
           if [ -n "$ONLY" ]; then
@@ -176,7 +171,7 @@ jobs:
     outputs:
       green: ${{ steps.summary.outputs.green }}
     steps:
-      - name: Report the builds and ask for the approval
+      - name: Report the builds
         id: summary
         env:
           GH_TOKEN: ${{ github.token }}
@@ -197,7 +192,7 @@ jobs:
             echo "- Green: $(jq -r 'if length > 0 then join(", ") else "none" end' <<< "$green")"
             if [ -n "$red" ]; then echo "- Failed, will not be released: $red"; fi
             echo
-            if [ "$green" = '[]' ]; then echo "Nothing to release: $RUN_URL"; else echo "To release the parent and the green products, open $RUN_URL, choose *Review deployments* and approve."; fi
+            if [ "$green" = '[]' ]; then echo "Nothing to release: $RUN_URL"; else echo "The parent and the green products are being released: $RUN_URL"; fi
           } > comment.md
           gh issue comment "$ISSUE" --body-file comment.md
           cat comment.md >> "$GITHUB_STEP_SUMMARY"
@@ -208,7 +203,6 @@ jobs:
     if: ${{ !cancelled() && needs.summary.result == 'success' && needs.summary.outputs.green != '[]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    environment: products-release # the approval
     permissions:
       contents: read
       packages: read

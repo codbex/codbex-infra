@@ -48,6 +48,8 @@ run-name: 'version set to ${{ inputs.release-version }} for release'
 permissions:
   contents: write
 
+# The plan of the organization gives its secrets to public repositories only. In a private one the token of the
+# run stands in for them below: it can push the image, the packages and the release branch of its own repository.
 env:
   # Maven reads com.codbex artifacts from GitHub Packages, which asks for a token even for public ones.
   # setup-java writes a settings.xml with the server 'github' that takes it from GITHUB_TOKEN.
@@ -160,8 +162,8 @@ jobs:
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_PASSWORD }}
+          username: ${{ secrets.DOCKER_USERNAME || github.actor }}
+          password: ${{ secrets.DOCKER_PASSWORD || github.token }}
 
       - name: Build and push by digest
         id: build
@@ -190,6 +192,8 @@ jobs:
     if: ${{ inputs.docker-release }}
     needs: release-docker-images
     runs-on: ubuntu-latest
+    permissions:
+      packages: write
     steps:
       - name: Download digests
         uses: actions/download-artifact@v4
@@ -205,8 +209,8 @@ jobs:
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_PASSWORD }}
+          username: ${{ secrets.DOCKER_USERNAME || github.actor }}
+          password: ${{ secrets.DOCKER_PASSWORD || github.token }}
 
       - name: Create manifest list and push
         working-directory: /tmp/digests
@@ -230,7 +234,7 @@ jobs:
     steps:
     - uses: actions/checkout@v3
       with:
-        token: ${{ secrets.GH_TOKEN }}
+        token: ${{ secrets.GH_TOKEN || github.token }}
         fetch-depth: 0
 
     - name: Cache local Maven repository
@@ -278,8 +282,8 @@ jobs:
       run: |
         git fetch
         git checkout ${{ inputs.branch }}
-        git config user.name "${{ secrets.GH_USERNAME }}"
-        git config user.email "${{ secrets.GH_EMAIL }}"
+        git config user.name "${{ secrets.GH_USERNAME || 'github-actions[bot]' }}"
+        git config user.email "${{ secrets.GH_EMAIL || '41898282+github-actions[bot]@users.noreply.github.com' }}"
 
     # An earlier attempt that pushed the release branch has already published to GitHub Packages.
     # A re-run must not publish again, GitHub Packages refuses a version it already has (409).

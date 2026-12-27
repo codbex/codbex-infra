@@ -24,7 +24,9 @@ env:
   # codbex-kronos, codbex-phoebe and codbex-theia are left out on purpose
   PRODUCTS: >-
     codbex-gaia codbex-rhea codbex-atlas codbex-helios codbex-hades codbex-hyperion codbex-iapetus
-    codbex-oceanus
+    codbex-oceanus codbex-metis
+  # Private repositories: read with a token, and what their build prints stays out of the log, which is public here
+  PRIVATE_PRODUCTS: codbex-metis
 
 jobs:
   detect:
@@ -116,6 +118,8 @@ jobs:
         with:
           repository: codbex/${{ matrix.product }}
           path: product
+          token: ${{ contains(env.PRIVATE_PRODUCTS, matrix.product) && secrets.GH_TOKEN || github.token }}
+          persist-credentials: false
 
       - name: Set up JDK Corretto 21
         uses: actions/setup-java@v4
@@ -150,7 +154,13 @@ jobs:
 
       - name: Build the product
         working-directory: product
-        run: mvn -B -ntp clean install
+        env:
+          PRIVATE: ${{ contains(env.PRIVATE_PRODUCTS, matrix.product) }}
+        run: |
+          if [ "$PRIVATE" != true ]; then exec mvn -B -ntp clean install; fi
+          mvn -B -ntp clean install > "$RUNNER_TEMP/build.log" 2>&1 || {
+            echo "::error::the build failed; the repository is private, so run it there or locally to see why"; exit 1
+          }
 
       - name: Mark as green
         run: echo ok > "$RUNNER_TEMP/green"
@@ -261,6 +271,7 @@ jobs:
       - name: Report the result
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASES_TOKEN: ${{ secrets.GH_TOKEN }} # also reads the releases of the private products
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.detect.outputs.version }}
           PRODUCTS: ${{ needs.detect.outputs.products }}
@@ -273,7 +284,7 @@ jobs:
             echo "| Dirigible $VERSION | Released |"
             echo "|---|---|"
             for repo in codbex-platform-parent $(jq -r '.[]' <<< "$PRODUCTS"); do
-              if url=$(gh release view "v$VERSION" -R "codbex/$repo" --json url --jq .url 2> /dev/null); then
+              if url=$(GH_TOKEN="$RELEASES_TOKEN" gh release view "v$VERSION" -R "codbex/$repo" --json url --jq .url 2> /dev/null); then
                 echo "| $repo | [yes]($url) |"
               else
                 echo "| $repo | **no** |"; missing=$((missing + 1))

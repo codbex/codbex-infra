@@ -71,6 +71,7 @@ jobs:
   pull-request:
     runs-on: ${{ matrix.runner }}
     permissions:
+      contents: read # a private repository cannot be checked out without it
       packages: read
     strategy:
       matrix:
